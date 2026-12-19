@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PulseMQ - İkili TCP Broker &amp; WAL Segment Müfettişi</title>
+  <style>
+    :root { --bg:#080d17; --panel:#111827; --card:#1b2436; --ink:#e2e8f0; --muted:#94a3b8; --line:#273449; --blue:#3b82f6; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--ink); font-size:12.5px; }
+    header { background:#020617; border-bottom:1px solid var(--line); padding:11px 18px; display:flex; align-items:center; justify-content:space-between; gap:10px; }
+    header h1 { margin:0; font-size:15.5px; display:flex; align-items:center; gap:8px; }
+    .tag { font-size:10.5px; padding:2px 8px; border-radius:999px; background:#0284c7; color:#fff; }
+    .main { display:grid; grid-template-columns:390px 1fr; gap:12px; padding:12px; }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; display:flex; flex-direction:column; gap:10px; }
+    .sec { font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:700; border-bottom:1px solid var(--line); padding-bottom:4px; }
+    .kpis { display:grid; grid-template-columns:repeat(5,1fr); gap:8px; }
+    .kpi { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:9px; }
+    .kpi span { display:block; font-size:10.5px; color:var(--muted); }
+    .kpi strong { font-size:17px; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    label { display:flex; flex-direction:column; gap:3px; font-size:11px; color:var(--muted); font-weight:600; }
+    input { padding:6px 8px; border:1px solid var(--line); background:var(--bg); color:var(--ink); border-radius:5px; font-size:12px; }
+    button { cursor:pointer; border:1px solid var(--line); background:var(--card); color:var(--ink); padding:6px 10px; border-radius:5px; font-size:11.5px; font-weight:600; }
+    button.primary { background:var(--blue); border-color:var(--blue); color:#fff; }
+    button.ok { border-color:var(--ok); color:var(--ok); }
+    button.warn { border-color:var(--warn); color:var(--warn); }
+    button.danger { border-color:var(--bad); color:var(--bad); }
+    table { width:100%; border-collapse:collapse; font-size:11.5px; }
+    th, td { border-bottom:1px solid var(--line); padding:6px 5px; text-align:left; vertical-align:top; }
+    th { color:var(--muted); font-size:10.5px; }
+    .mono { font-family:Consolas,monospace; font-size:11px; word-break:break-word; }
+    .box { background:#020617; border:1px solid var(--line); border-radius:6px; padding:8px; font-family:Consolas,monospace; font-size:11px; color:#67e8f9; white-space:pre-wrap; word-break:break-word; max-height:170px; overflow:auto; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>PulseMQ İkili TCP Mesaj Brokerı <span class="tag">PMv1 + CRC32 + Pipelines + Segmented WAL</span></h1>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <span id="tcpInfo" class="mono" style="color:var(--muted);">Port kontrol ediliyor...</span>
+    <button class="primary" onclick="refreshAll()">Yenile</button>
+  </div>
+</header>
+<div class="main">
+  <section class="panel">
+    <div class="sec">TCP Üzerinden İkili Yayın &amp; Tüketim</div>
+    <div class="grid2">
+      <label>Topic<input id="topic" value="orders.events" /></label>
+      <label>Consumer Group<input id="group" value="billing-workers" /></label>
+    </div>
+    <div class="grid2">
+      <label>Mesaj Anahtarı<input id="msgKey" value="ORD-9941" /></label>
+      <label>Lease (ms)<input id="leaseMs" type="number" value="4000" /></label>
+    </div>
+    <label>Yük (Payload)<input id="msgBody" value='{"order":"SIP-9941","amountKurus":249000}' /></label>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      <button class="primary" onclick="pubTcp()">TCP Yayınla</button>
+      <button class="ok" onclick="pollTcp()">TCP Poll Et</button>
+      <button class="warn" onclick="burstTcp(1000)">1.000x Batch TCP Burst</button>
+    </div>
+
+    <div class="sec">Alınan Mesajlar (Ack / Nack -> DLQ)</div>
+    <div style="max-height:190px;overflow:auto;">
+      <table>
+        <thead><tr><th>Offset</th><th>Deneme</th><th>Anahtar / Yük</th><th>İşlem</th></tr></thead>
+        <tbody id="polledBody"></tbody>
+      </table>
+    </div>
+
+    <div class="sec">Son Wire / Burst Ölçüm Çıktısı</div>
+    <div id="logBox" class="box">Hazır.</div>
+  </section>
+
+  <section class="panel">
+    <div class="kpis" id="kpis"></div>
+
+    <div class="sec">Topic WAL Segmentleri, Offsetler ve DLQ</div>
+    <table>
+      <thead><tr><th>Topic</th><th>High Watermark</th><th>Segment / Disk</th><th>Truncated Recovery</th><th>DLQ</th></tr></thead>
+      <tbody id="topicBody"></tbody>
+    </table>
+
+    <div class="sec">Consumer Group Offset Checkpoint ve In-Flight Durumu</div>
+    <table>
+      <thead><tr><th>Topic / Grup</th><th>Cursor</th><th>In-Flight</th><th>Acked</th><th>Nacked / Redeliv</th><th>Lag</th></tr></thead>
+      <tbody id="groupBody"></tbody>
+    </table>
+  </section>
+</div>
+<script>
+let lastPolled = [];
+async function api(url, body=null) {
+  const opts = body ? { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) } : {};
+  const r = await fetch(url, opts);
+  return r.json();
+}
+
+async function refreshAll() {
+  const d = await api('/api/broker/stats');
+  const s = d.Stats;
+  document.getElementById('tcpInfo').textContent = `TCP 127.0.0.1:${d.TcpPort} | Conn: ${d.ActiveConnections} | Frames: ${d.FramesProcessed}`;
+  document.getElementById('kpis').innerHTML = `
+    <div class="kpi"><span>Yayınlanan (Publish)</span><strong>${s.PublishedTotal.toLocaleString('tr-TR')}</strong></div>
+    <div class="kpi"><span>Teslim (Delivered)</span><strong>${s.DeliveredTotal.toLocaleString('tr-TR')}</strong></div>
+    <div class="kpi"><span>Onaylı (Acked)</span><strong style="color:var(--ok)">${s.AckedTotal.toLocaleString('tr-TR')}</strong></div>
+    <div class="kpi"><span>DLQ Yönlendirme</span><strong style="color:${s.DlqRoutedTotal>0?'var(--bad)':'var(--ink)'}">${s.DlqRoutedTotal}</strong></div>
+    <div class="kpi"><span>Toplam WAL Disk</span><strong>${(s.TotalWalDiskBytes/1024).toFixed(1)} KiB</strong></div>`;
+
+  document.getElementById('topicBody').innerHTML = s.Topics.map(t => `
+    <tr>
+      <td class="mono"><strong>${esc(t.TopicName)}</strong></td>
+      <td class="mono">${t.HighWatermarkOffset}</td>
+      <td class="mono">${t.SegmentCount} seg / ${(t.WalDiskBytes/1024).toFixed(1)} KiB</td>
+      <td class="mono">${t.TruncatedRecoveryBytes} B</td>
+      <td class="mono">${t.DeadLetterCount}</td>
+    </tr>`).join('');
+
+  const grpRows = [];
+  for (const t of s.Topics) {
+    for (const g of t.ConsumerGroups) {
+      grpRows.push(`<tr>
+        <td class="mono">${esc(t.TopicName)} / <strong>${esc(g.GroupName)}</strong></td>
+        <td class="mono">${g.NextCursorOffset}</td>
+        <td class="mono">${g.PendingAckCount}</td>
+        <td class="mono">${g.AckedTotal}</td>
+        <td class="mono">${g.NackedTotal} / ${g.RedeliveredTotal}</td>
+        <td class="mono">${g.LagMessages}</td>
+      </tr>`);
+    }
+  }
+  document.getElementById('groupBody').innerHTML = grpRows.join('');
+}
+
+async function pubTcp() {
+  const res = await api('/api/broker/publish-tcp', { Topic: topic.value, Key: msgKey.value, Body: msgBody.value });
+  logBox.textContent = JSON.stringify(res, null, 2);
+  await refreshAll();
+}
+
+async function pollTcp() {
+  lastPolled = await api('/api/broker/poll-tcp', { Topic: topic.value, Group: group.value, MaxMessages: 8, LeaseMs: +leaseMs.value });
+  polledBody.innerHTML = lastPolled.map(m => `
+    <tr>
+      <td class="mono">#${m.Offset}</td>
+      <td class="mono">${m.DeliveryAttempt}</td>
+      <td class="mono"><strong>${esc(m.Key)}</strong><br/>${esc(m.BodyText.slice(0,26))}</td>
+      <td style="white-space:nowrap;"><button class="ok" onclick="ackMsg(${m.Offset})">Ack</button> <button class="danger" onclick="nackMsg(${m.Offset})">Nack</button></td>
+    </tr>`).join('');
+  await refreshAll();
+}
+
+async function ackMsg(off) { logBox.textContent = JSON.stringify(await api('/api/broker/ack-tcp', { Topic: topic.value, Group: group.value, Offset: off }), null, 2); await pollTcp(); }
+async function nackMsg(off) { logBox.textContent = JSON.stringify(await api('/api/broker/nack-tcp', { Topic: topic.value, Group: group.value, Offset: off, Reason: 'UI manual nack' }), null, 2); await pollTcp(); }
+async function burstTcp(count) { logBox.textContent = JSON.stringify(await api('/api/broker/burst-tcp', { Topic: topic.value, Count: count, PayloadBytes: 256 }), null, 2); await refreshAll(); }
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+refreshAll();
+setInterval(() => refreshAll().catch(()=>{}), 2000);
+</script>
+</body>
+</html>
